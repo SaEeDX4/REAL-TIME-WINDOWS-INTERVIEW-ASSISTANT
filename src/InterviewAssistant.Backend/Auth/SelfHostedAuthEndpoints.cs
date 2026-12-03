@@ -84,10 +84,55 @@ public static class SelfHostedAuthEndpoints
         g.MapGet("/verify", async (HttpContext ctx, SelfHostedAuthService svc, CancellationToken ct) =>
         {
             var q = ctx.Request.Query;
-            var target = await svc.VerifyEmailTokenAsync(q.TryGetValue("token_hash", out var t) ? t.ToString() : "",
-                q.TryGetValue("type", out var ty) ? ty.ToString() : "",
-                q.TryGetValue("redirect_to", out var r) ? r.ToString() : "", ct);
+            var tokenHash = q.TryGetValue("token_hash", out var t) ? t.ToString() : "";
+            var type = q.TryGetValue("type", out var ty) ? ty.ToString() : "";
+            var redirectTo = q.TryGetValue("redirect_to", out var r) ? r.ToString() : "";
+            // Web set-password flow (stage 5): a recovery link opened in a plain browser — no app PKCE in
+            // play, non-loopback redirect; see SelfHostedAuthService.PeekVerifyFlowAsync for the exact rule —
+            // goes to the set-password page with the token INTACT. /verify must not consume it here; the
+            // page's POST consumes it when the password is actually set.
+            if (await svc.PeekVerifyFlowAsync(tokenHash, type, redirectTo, ct) == SelfHostedAuthService.VerifyFlow.WebRecovery)
+                return Results.Redirect("/auth/v1/reset-password?token_hash=" + Uri.EscapeDataString(tokenHash));
+            var target = await svc.VerifyEmailTokenAsync(tokenHash, type, redirectTo, ct);
             return Results.Redirect(target);
+        });
+
+        // The browser set-password page (stage 5): how an owner sets a password from a phone browser with no
+        // app and no e-mail client round-trip beyond opening the link. GET never consumes the code.
+        g.MapGet("/reset-password", (HttpContext ctx) =>
+        {
+            var tokenHash = ctx.Request.Query.TryGetValue("token_hash", out var t) ? t.ToString() : "";
+            return tokenHash.Length == 0
+                ? Html(ResetPasswordPages.Error("This password reset link is invalid or has expired."), 400)
+                : Html(ResetPasswordPages.Form(tokenHash, null), 200);
+        });
+
+        g.MapPost("/reset-password", async (HttpContext ctx, SelfHostedAuthService svc, CancellationToken ct) =>
+        {
+            if (!ctx.Request.HasFormContentType)
+                return Html(ResetPasswordPages.Error("This password reset link is invalid or has expired."), 400);
+            var form = await ctx.Request.ReadFormAsync(ct);
+            var tokenHash = form["token_hash"].ToString();
+            var password = form["password"].ToString();
+            var confirm = form["confirm_password"].ToString();
+            if (tokenHash.Length == 0)
+                return Html(ResetPasswordPages.Error("This password reset link is invalid or has expired."), 400);
+            // A mismatch is the owner's typo, not a spent link: show the form again, code untouched.
+            if (password != confirm)
+                return Html(ResetPasswordPages.Form(tokenHash, "The two passwords do not match. Please try again."), 400);
+            try
+            {
+                await svc.ResetPasswordWithRecoveryTokenAsync(tokenHash, password, ct);
+                return Html(ResetPasswordPages.Success(), 200);
+            }
+            catch (GoTrueException ex)
+            {
+                // A weak password is likewise retryable (the service did not consume the code): back to the
+                // form. Anything else (invalid/expired/used link) is final and gets the plain error page.
+                return ex.Code == "weak_password"
+                    ? Html(ResetPasswordPages.Form(tokenHash, ex.Message), ex.Status)
+                    : Html(ResetPasswordPages.Error(ex.Message), ex.Status);
+            }
         });
 
         g.MapGet("/user", async (HttpContext ctx, SelfHostedAuthService svc, AuthSigningKeyProvider keys, IOptions<AuthOptions> auth, TimeProvider time, CancellationToken ct) =>
@@ -134,6 +179,9 @@ public static class SelfHostedAuthEndpoints
     }
 
     // ---------- helpers ----------
+
+    private static IResult Html(string body, int status) =>
+        Results.Content(body, "text/html; charset=utf-8", statusCode: status);
 
     private static bool CheckApiKey(HttpContext ctx, IOptions<AuthOptions> auth)
     {
@@ -214,4 +262,73 @@ public static class SelfHostedAuthEndpoints
     };
 
     private static string Iso(DateTime utc) => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToString("o");
+}
+
+/// <summary>
+/// The self-contained HTML of the web set-password flow (stage 5): one inline-styled, mobile-friendly page
+/// per state — the form, success, and a plain error page. No external assets, no third-party branding; the
+/// product name is Interview Assistant. All interpolated values are HTML-encoded.
+/// </summary>
+internal static class ResetPasswordPages
+{
+    private const string Css = """
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #f4f5f7; color: #1c1e21; }
+        .card { max-width: 420px; margin: 8vh auto; background: #fff; border-radius: 12px; padding: 28px 24px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+        h1 { font-size: 20px; margin: 0 0 6px; }
+        p { font-size: 15px; line-height: 1.5; color: #444; }
+        label { display: block; font-size: 14px; font-weight: 600; margin: 16px 0 6px; }
+        input { width: 100%; padding: 12px; font-size: 16px; border: 1px solid #c9ccd1; border-radius: 8px; }
+        button { width: 100%; margin-top: 22px; padding: 13px; font-size: 16px; font-weight: 600; color: #fff; background: #14532d; border: 0; border-radius: 8px; cursor: pointer; }
+        .error { background: #fdecea; color: #8f1d13; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+        .brand { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: #6b7280; margin-bottom: 10px; }
+        """;
+
+    private static string Page(string title, string inner) => $$"""
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{{System.Net.WebUtility.HtmlEncode(title)}}</title>
+        <style>{{Css}}</style>
+        </head>
+        <body>
+        <main class="card">
+        <div class="brand">Interview Assistant</div>
+        {{inner}}
+        </main>
+        </body>
+        </html>
+        """;
+
+    public static string Form(string tokenHash, string? error)
+    {
+        var errorBlock = error == null ? "" : $"""<p class="error">{System.Net.WebUtility.HtmlEncode(error)}</p>""";
+        var inner = $$"""
+            <h1>Set your password</h1>
+            <p>Choose a new password for your Interview Assistant account.</p>
+            {{errorBlock}}
+            <form method="post" action="/auth/v1/reset-password">
+            <input type="hidden" name="token_hash" value="{{System.Net.WebUtility.HtmlEncode(tokenHash)}}">
+            <label for="password">New password</label>
+            <input id="password" name="password" type="password" autocomplete="new-password" required>
+            <label for="confirm_password">Confirm new password</label>
+            <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
+            <button type="submit">Set password</button>
+            </form>
+            """;
+        return Page("Set your password — Interview Assistant", inner);
+    }
+
+    public static string Success() => Page("Password set — Interview Assistant", """
+        <h1>Password set</h1>
+        <p>Your password has been set. You can now sign in in the Interview Assistant app with your new password.</p>
+        """);
+
+    public static string Error(string message) => Page("Link problem — Interview Assistant", $$"""
+        <h1>This link can't be used</h1>
+        <p class="error">{{System.Net.WebUtility.HtmlEncode(message)}}</p>
+        <p>Password reset links work only once and expire after a while. Open the Interview Assistant app and request a new password reset, then use the newest link.</p>
+        """);
 }
