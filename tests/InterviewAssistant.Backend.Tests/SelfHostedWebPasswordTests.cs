@@ -85,7 +85,7 @@ public class SelfHostedWebPasswordTests : IClassFixture<SelfHostedAuthFactory>
 
         // A weak password is retryable too.
         var weak = await SubmitReset(tokenHash, "123", "123");
-        Assert.Equal(HttpStatusCode.BadRequest, weak.StatusCode);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, weak.StatusCode); // the module's canonical weak_password status
         Assert.Contains("at least", await weak.Content.ReadAsStringAsync());
 
         // The real submit: success page, password set, account confirmed as a side effect.
