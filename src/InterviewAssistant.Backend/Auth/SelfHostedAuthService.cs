@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -185,6 +186,59 @@ public sealed class SelfHostedAuthService
         await _db.SaveChangesAsync(ct);
         return target;
     }
+
+    // ---------- web set-password flow (stage 5) ----------
+
+    /// <summary>How a GET /verify hit is handled: the standard GoTrue flow, or the browser set-password page.</summary>
+    public enum VerifyFlow { Standard, WebRecovery }
+
+    /// <summary>
+    /// Decides — WITHOUT consuming anything — whether a /verify hit belongs to the web set-password flow.
+    /// The rule: type=recovery AND the stored code carries NO PKCE code challenge (no app flow in play) AND
+    /// the effective redirect target (the redirect_to parameter, else the one stored with the code) is NOT a
+    /// loopback URL. Desktop recovery always supplies a code challenge and a loopback redirect_to, so it can
+    /// never take the web branch; a recovery requested without a challenge (e.g. by an operator preparing an
+    /// account) and opened in a plain browser always does. Unknown/consumed/expired codes report Standard so
+    /// <see cref="VerifyEmailTokenAsync"/> raises the canonical otp_expired error for them.
+    /// </summary>
+    public async Task<VerifyFlow> PeekVerifyFlowAsync(string tokenHash, string type, string redirectTo, CancellationToken ct)
+    {
+        if (type != "recovery") return VerifyFlow.Standard;
+        var row = await _db.AuthOneTimeCodes.FirstOrDefaultAsync(c => c.EmailTokenHash == Hash(tokenHash) && c.Purpose == "recovery", ct);
+        if (row == null || row.EmailTokenConsumedUtc != null || row.ExpiresUtc <= Now) return VerifyFlow.Standard;
+        if (row.CodeChallenge != null) return VerifyFlow.Standard;
+        var target = redirectTo.Length > 0 ? redirectTo : row.RedirectTo;
+        return IsLoopbackUrl(target) ? VerifyFlow.Standard : VerifyFlow.WebRecovery;
+    }
+
+    /// <summary>
+    /// POST of the web set-password page: validates the recovery code, sets the password, confirms the account
+    /// if it was unconfirmed, and revokes ALL of the user's refresh tokens (every family — the standard
+    /// post-reset session hygiene). Retryable rejections (weak password) happen BEFORE the code is consumed,
+    /// so the owner can simply try again from the same link; the code is consumed only on success.
+    /// </summary>
+    public async Task<AuthUser> ResetPasswordWithRecoveryTokenAsync(string tokenHash, string newPassword, CancellationToken ct)
+    {
+        var row = await _db.AuthOneTimeCodes.FirstOrDefaultAsync(c => c.EmailTokenHash == Hash(tokenHash) && c.Purpose == "recovery", ct);
+        if (row == null || row.EmailTokenConsumedUtc != null || row.ExpiresUtc <= Now)
+            throw new GoTrueException(400, "otp_expired", "This password reset link is invalid or has expired.");
+        ValidatePassword(newPassword);
+        var user = await _db.AuthUsers.FirstAsync(u => u.Id == row.UserId, ct);
+        ThrowIfBanned(user);
+        row.EmailTokenConsumedUtc = Now;
+        user.PasswordHash = _hasher.HashPassword(user, newPassword);
+        if (user.EmailConfirmedUtc == null) user.EmailConfirmedUtc = Now;
+        user.UpdatedUtc = Now;
+        var tokens = await _db.AuthRefreshTokens.Where(t => t.UserId == user.Id && t.RevokedUtc == null).ToListAsync(ct);
+        foreach (var t in tokens) t.RevokedUtc = Now;
+        await _db.SaveChangesAsync(ct);
+        return user;
+    }
+
+    private static bool IsLoopbackUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+         (IPAddress.TryParse(uri.Host, out var ip) && IPAddress.IsLoopback(ip)));
 
     // ---------- authenticated user operations ----------
 
