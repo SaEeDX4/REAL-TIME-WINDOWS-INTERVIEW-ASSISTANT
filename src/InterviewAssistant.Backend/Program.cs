@@ -65,7 +65,9 @@ var selfHosted = (cfg.GetSection("Auth").Get<AuthOptions>() ?? new AuthOptions()
 builder.Services.AddSingleton<AuthSigningKeyProvider>();
 if (selfHosted.Enabled)
 {
-    builder.Services.AddSingleton<IAuthEmailSender, LoggingAuthEmailSender>();
+    // Real SMTP when Auth:SelfHosted:Email is fully configured, the logging sender otherwise (see
+    // AuthEmailSenderSelection — the one place that rule is defined).
+    builder.Services.AddSingleton(typeof(IAuthEmailSender), AuthEmailSenderSelection.SelectSenderType(selfHosted.Email));
     builder.Services.AddScoped<SelfHostedAuthService>();
 }
 builder.Services.AddSingleton(TimeProvider.System);
