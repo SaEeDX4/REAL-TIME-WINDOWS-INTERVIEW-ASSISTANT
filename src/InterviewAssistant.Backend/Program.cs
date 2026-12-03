@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Threading.RateLimiting;
+using InterviewAssistant.Backend.Auth;
 using InterviewAssistant.Backend.Data;
 using InterviewAssistant.Backend.Endpoints;
 using InterviewAssistant.Backend.Infrastructure;
@@ -57,6 +58,16 @@ builder.WebHost.ConfigureKestrel(k => k.Limits.MaxRequestBodySize = cfg.GetValue
 builder.Services.AddHttpClient("jwks", c => c.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddSingleton<JwksProvider>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<JwksProvider>());
+// Self-hosted auth (migration S2): the signing-key provider is lazy and harmless while the module is off; the
+// service and e-mail sender are only registered when an operator enables the module, so default deployments are
+// byte-for-byte the current behaviour.
+var selfHosted = (cfg.GetSection("Auth").Get<AuthOptions>() ?? new AuthOptions()).SelfHosted;
+builder.Services.AddSingleton<AuthSigningKeyProvider>();
+if (selfHosted.Enabled)
+{
+    builder.Services.AddSingleton<IAuthEmailSender, LoggingAuthEmailSender>();
+    builder.Services.AddScoped<SelfHostedAuthService>();
+}
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddMemoryCache();
 builder.Services.AddDbContext<AppDbContext>(o => o.UseNpgsql(cfg.GetConnectionString("Db")));
@@ -73,7 +84,10 @@ builder.Services.AddScoped<ConfigService>();
 builder.Services.AddScoped<DocumentService>();
 builder.Services.AddScoped<AccountService>();
 builder.Services.AddScoped<BillingWebhookProcessor>();
-builder.Services.AddHttpClient<IIdentityAdmin, SupabaseIdentityAdmin>("supabase-admin", c => c.Timeout = TimeSpan.FromSeconds(15));
+if (selfHosted.LocalIdentityAdmin)
+    builder.Services.AddScoped<IIdentityAdmin, LocalIdentityAdmin>();
+else
+    builder.Services.AddHttpClient<IIdentityAdmin, SupabaseIdentityAdmin>("supabase-admin", c => c.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddScoped<IdentityDeletionService>();
 builder.Services.Configure<RelayOptions>(cfg.GetSection("Relay"));
 builder.Services.AddSingleton<RealtimeRelayRegistry>();
@@ -85,9 +99,12 @@ builder.Services.AddHostedService<SessionSweeper>();
 // Resolved lazily from DI so configuration overrides (tests, environment) and the injected clock are honoured.
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer();
 builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
-    .Configure<IOptions<AuthOptions>, TimeProvider, IHostEnvironment, JwksProvider>((o, authOptions, clock, env, jwks) =>
+    .Configure<IOptions<AuthOptions>, TimeProvider, IHostEnvironment, JwksProvider, AuthSigningKeyProvider>((o, authOptions, clock, env, jwks, selfKeys) =>
 {
     var auth = authOptions.Value;
+    // Dual-run window (migration S4): with ValidateTokens on, self-issued tokens validate ALONGSIDE Supabase-issued
+    // ones — both issuers, both key sources. With the flag off every parameter below is exactly the legacy setup.
+    var dual = auth.SelfHosted.Enabled && auth.SelfHosted.ValidateTokens && auth.SelfHosted.Issuer.Length > 0;
     o.RequireHttpsMetadata = !env.IsDevelopment() && !env.IsEnvironment("Testing");
     o.MapInboundClaims = false;
     o.TimeProvider = clock;
@@ -103,10 +120,18 @@ builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationSc
             return exp.HasValue && exp.Value.ToUniversalTime() + p.ClockSkew > now && (!nbf.HasValue || nbf.Value.ToUniversalTime() - p.ClockSkew <= now);
         },
     };
+    if (dual) o.TokenValidationParameters.ValidIssuers = new[] { auth.Issuer, auth.SelfHosted.Issuer };
     if (!string.IsNullOrEmpty(auth.JwtSecret))
-        o.TokenValidationParameters.IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(auth.JwtSecret));
+    {
+        var symmetric = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(auth.JwtSecret));
+        if (dual) o.TokenValidationParameters.IssuerSigningKeys = new SecurityKey[] { symmetric, selfKeys.Key };
+        else o.TokenValidationParameters.IssuerSigningKey = symmetric;
+    }
     else if (!string.IsNullOrEmpty(auth.JwksUrl))
-        o.TokenValidationParameters.IssuerSigningKeyResolver = (_, _, kid, _) => jwks.Resolve(kid);
+        o.TokenValidationParameters.IssuerSigningKeyResolver = (_, _, kid, _) =>
+            dual ? jwks.Resolve(kid).Concat(new SecurityKey[] { selfKeys.Key }) : jwks.Resolve(kid);
+    else if (dual)
+        o.TokenValidationParameters.IssuerSigningKey = selfKeys.Key;
     o.Events = new JwtBearerEvents
     {
         // Reason only — the token itself is never logged.
@@ -204,6 +229,16 @@ app.MapGet("/health/ready", async (AppDbContext db, JwksProvider jwks, Cancellat
     return pending == 0 ? Results.Ok(new { status = "ready" }) : Results.Json(new { status = "migrations_pending", pending }, statusCode: 503);
 });
 app.MapApi();
+if (selfHosted.Enabled)
+{
+    // GoTrue-shaped error JSON for the /auth/v1 surface only; every other route keeps the existing pipeline.
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Path.StartsWithSegments("/auth/v1")) await SelfHostedAuthEndpoints.GoTrueErrorMiddleware(ctx, next);
+        else await next();
+    });
+    app.MapSelfHostedAuth();
+}
 app.Run();
 
 public partial class Program { }

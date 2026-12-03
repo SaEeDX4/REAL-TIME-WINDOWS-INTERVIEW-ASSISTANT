@@ -19,6 +19,9 @@ public sealed class AppDbContext : DbContext
     public DbSet<PreparationJob> PreparationJobs => Set<PreparationJob>();
     public DbSet<ConfigEntry> Config => Set<ConfigEntry>();
     public DbSet<AuditEntry> Audit => Set<AuditEntry>();
+    public DbSet<AuthUser> AuthUsers => Set<AuthUser>();
+    public DbSet<AuthRefreshToken> AuthRefreshTokens => Set<AuthRefreshToken>();
+    public DbSet<AuthOneTimeCode> AuthOneTimeCodes => Set<AuthOneTimeCode>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -98,6 +101,26 @@ public sealed class AppDbContext : DbContext
         {
             e.ToTable("preparation_jobs"); e.HasKey(x => x.Id); e.HasIndex(x => new { x.UserId, x.CreatedUtc });
             e.HasOne<UserAccount>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<AuthUser>(e =>
+        {
+            e.ToTable("auth_users"); e.HasKey(x => x.Id);
+            e.Property(x => x.Email).HasMaxLength(320); e.HasIndex(x => x.Email).IsUnique();
+        });
+        b.Entity<AuthRefreshToken>(e =>
+        {
+            e.ToTable("auth_refresh_tokens"); e.HasKey(x => x.Id);
+            e.Property(x => x.TokenHash).HasMaxLength(64); e.HasIndex(x => x.TokenHash).IsUnique();
+            e.HasIndex(x => new { x.UserId, x.FamilyId });
+            e.HasOne<AuthUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+        });
+        b.Entity<AuthOneTimeCode>(e =>
+        {
+            e.ToTable("auth_one_time_codes"); e.HasKey(x => x.Id);
+            e.Property(x => x.Purpose).HasMaxLength(16);
+            e.Property(x => x.EmailTokenHash).HasMaxLength(64); e.HasIndex(x => x.EmailTokenHash);
+            e.Property(x => x.AuthCodeHash).HasMaxLength(64); e.HasIndex(x => x.AuthCodeHash);
+            e.HasOne<AuthUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
         });
         b.Entity<ConfigEntry>(e => { e.ToTable("runtime_config"); e.HasKey(x => x.Key); e.Property(x => x.ValueJson).HasColumnType("jsonb"); });
         b.Entity<AuditEntry>(e => { e.ToTable("audit_log"); e.HasKey(x => x.Id); e.HasIndex(x => x.AtUtc); });

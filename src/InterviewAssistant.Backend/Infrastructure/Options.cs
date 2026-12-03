@@ -25,6 +25,48 @@ public sealed class AuthOptions
 
     public string EffectiveSupabaseUrl =>
         SupabaseUrl.Length > 0 ? SupabaseUrl.TrimEnd('/') : Issuer.EndsWith("/auth/v1", StringComparison.Ordinal) ? Issuer[..^"/auth/v1".Length] : "";
+
+    /// <summary>Self-hosted (GoTrue-compatible) auth module. OFF by default: production behaviour is unchanged until enabled.</summary>
+    public SelfHostedAuthOptions SelfHosted { get; set; } = new();
+}
+
+/// <summary>
+/// Auth served by this backend itself (see <c>Auth/SelfHostedAuthService.cs</c>), replacing the Supabase dependency.
+/// Bound from <c>Auth:SelfHosted</c>. Every flag defaults to the current production behaviour (module disabled,
+/// Supabase tokens only, Supabase identity admin), so deploying this code changes nothing until an operator flips
+/// <see cref="Enabled"/> in a coordinated cutover (plan stages S4–S5).
+/// </summary>
+public sealed class SelfHostedAuthOptions
+{
+    /// <summary>Master switch: maps the /auth/v1 endpoints, issues tokens, and (with <see cref="ValidateTokens"/>) validates them.</summary>
+    public bool Enabled { get; set; }
+    /// <summary>Accept self-issued tokens in JWT validation alongside Supabase-issued ones (the dual-run window, S4).</summary>
+    public bool ValidateTokens { get; set; }
+    /// <summary>Use the local identity admin (delete the local auth row) instead of the Supabase admin API.</summary>
+    public bool LocalIdentityAdmin { get; set; }
+    /// <summary>Point /api/v1/config's auth URL at this backend (stage S4 flip). Off = config keeps serving Supabase.</summary>
+    public bool ServeClientConfig { get; set; }
+    /// <summary>Issuer written into self-issued tokens, e.g. https://api.example.com/auth/v1. Required when enabled.</summary>
+    public string Issuer { get; set; } = "";
+    /// <summary>Public base URL of this backend WITHOUT /auth/v1 (clients append it), e.g. https://api.example.com.</summary>
+    public string PublicBaseUrl { get; set; } = "";
+    /// <summary>Value clients must send as the <c>apikey</c> header (they already send one). Empty = header not checked.</summary>
+    public string ApiKey { get; set; } = "";
+    /// <summary>New accounts must confirm their e-mail before password sign-in (mirrors the Supabase project setting).</summary>
+    public bool RequireEmailConfirmation { get; set; } = true;
+    public int AccessTokenLifetimeSeconds { get; set; } = 3600;
+    public int RefreshTokenLifetimeDays { get; set; } = 30;
+    public int OneTimeCodeLifetimeMinutes { get; set; } = 60;
+    /// <summary>Minimum password length (the Supabase project's default is 6).</summary>
+    public int MinimumPasswordLength { get; set; } = 6;
+    /// <summary>
+    /// Directory holding the persisted RSA signing key (signing-key.pem). Empty = &lt;user profile&gt;/.aspnet/selfhost-auth,
+    /// which in the self-hosted Docker stack is the persisted ia-dp-keys volume (mounted at /home/app/.aspnet), so the
+    /// key — and therefore every issued token's trust — survives container recreation.
+    /// </summary>
+    public string KeyDirectory { get; set; } = "";
+    /// <summary>Optional PKCS#8 PEM signing key supplied via configuration/secret store; wins over the file in <see cref="KeyDirectory"/>.</summary>
+    public string SigningKeyPem { get; set; } = "";
 }
 
 public sealed class OpenAiOptions
@@ -131,6 +173,8 @@ public static class ConfigValidation
         if (string.IsNullOrWhiteSpace(auth.JwksUrl) && string.IsNullOrWhiteSpace(auth.JwtSecret)) e.Add("Auth__JwksUrl (or Auth__JwtSecret outside production) is required.");
         if (production && string.IsNullOrWhiteSpace(auth.JwksUrl)) e.Add("Auth__JwksUrl is required in production (asymmetric JWT verification).");
         if (production && !string.IsNullOrWhiteSpace(auth.JwtSecret)) e.Add("Auth__JwtSecret must not be set in production; use Auth__JwksUrl.");
+        if (auth.SelfHosted.Enabled && !Uri.TryCreate(auth.SelfHosted.Issuer, UriKind.Absolute, out _)) e.Add("Auth__SelfHosted__Issuer must be an absolute URL (https://<host>/auth/v1) when self-hosted auth is enabled.");
+        if (auth.SelfHosted.Enabled && auth.SelfHosted is { AccessTokenLifetimeSeconds: <= 0 }) e.Add("Auth__SelfHosted__AccessTokenLifetimeSeconds must be positive.");
         if (production && string.IsNullOrWhiteSpace(ai.ApiKey)) e.Add("OpenAI__ApiKey is required.");
         if (production && string.IsNullOrWhiteSpace(paddle.ApiKey)) e.Add("Paddle__ApiKey is required.");
         if (production && string.IsNullOrWhiteSpace(paddle.WebhookSecret)) e.Add("Paddle__WebhookSecret is required.");

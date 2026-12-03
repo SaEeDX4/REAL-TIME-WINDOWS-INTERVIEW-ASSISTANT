@@ -27,6 +27,60 @@ public sealed class DeletedAccountMarker
     public DateTime DeletedUtc { get; set; }
 }
 
+/// <summary>
+/// A sign-in identity owned by THIS backend (self-hosted auth, migration stages S2+). Deliberately separate from
+/// <see cref="UserAccount"/>: the account row is created from the verified JWT subject exactly as with Supabase-issued
+/// tokens, so both identity sources share one account table during the dual-run window. Only a password HASH is stored
+/// (PBKDF2 via ASP.NET Core's PasswordHasher); the password itself never touches the database or the logs.
+/// </summary>
+public sealed class AuthUser
+{
+    public Guid Id { get; set; }                       // becomes the JWT "sub" of self-issued tokens
+    public string Email { get; set; } = "";            // normalised (trimmed, lower-cased); unique
+    public string? PasswordHash { get; set; }          // null for magic-link-only accounts
+    public DateTime? EmailConfirmedUtc { get; set; }
+    public DateTime? BannedUntilUtc { get; set; }
+    public DateTime? LastSignInUtc { get; set; }
+    public DateTime CreatedUtc { get; set; }
+    public DateTime UpdatedUtc { get; set; }
+}
+
+/// <summary>One refresh token in a rotation family. Only the SHA-256 hash of the token is stored.</summary>
+public sealed class AuthRefreshToken
+{
+    public Guid Id { get; set; }
+    public Guid UserId { get; set; }
+    public Guid SessionId { get; set; }                // the session (access-token "session_id" claim) this token belongs to
+    public Guid FamilyId { get; set; }                 // one sign-in = one family; reuse of a rotated token revokes the family
+    public string TokenHash { get; set; } = "";        // SHA-256 hex of the opaque refresh token; unique
+    /// <summary>Time of the PRIMARY authentication that started this family; carried unchanged across refreshes into the access token's amr claim (the backend's recent-auth checks rely on it, exactly as with Supabase tokens).</summary>
+    public DateTime AuthenticatedUtc { get; set; }
+    public DateTime CreatedUtc { get; set; }
+    public DateTime ExpiresUtc { get; set; }
+    public DateTime? RotatedUtc { get; set; }          // set when a newer token replaced this one
+    public DateTime? RevokedUtc { get; set; }          // logout, reuse detection, or admin action
+}
+
+/// <summary>
+/// A one-time e-mail flow (signup confirmation, magic link, password recovery), GoTrue-style: the e-mail carries a
+/// verify link with a token hash; verifying mints a single-use PKCE auth code bound to the caller's code challenge.
+/// Both secrets are stored only as SHA-256 hashes.
+/// </summary>
+public sealed class AuthOneTimeCode
+{
+    public Guid Id { get; set; }
+    public Guid UserId { get; set; }
+    public string Purpose { get; set; } = "";          // signup | magiclink | recovery
+    public string EmailTokenHash { get; set; } = "";   // SHA-256 hex of the token in the e-mailed verify link
+    public string? CodeChallenge { get; set; }         // PKCE S256 challenge supplied by the client (base64url)
+    public string RedirectTo { get; set; } = "";
+    public string? AuthCodeHash { get; set; }          // SHA-256 hex of the PKCE auth code, set by /verify
+    public DateTime CreatedUtc { get; set; }
+    public DateTime ExpiresUtc { get; set; }
+    public DateTime? EmailTokenConsumedUtc { get; set; }
+    public DateTime? AuthCodeConsumedUtc { get; set; }
+}
+
 public sealed class Subscription
 {
     public Guid Id { get; set; }

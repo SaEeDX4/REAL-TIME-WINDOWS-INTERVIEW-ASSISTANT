@@ -35,6 +35,14 @@ public sealed class ConfigService
 
     private AuthClientConfig PublicAuth()
     {
+        // Migration S4 flip (behind its own flag, default off): clients are pointed at this backend's own /auth/v1.
+        // They append "/auth/v1" to the URL and send the key as the apikey header, exactly as with Supabase.
+        if (_auth.SelfHosted.Enabled && _auth.SelfHosted.ServeClientConfig && _auth.SelfHosted.PublicBaseUrl.Length > 0)
+        {
+            var selfKey = _auth.SelfHosted.ApiKey.Length > 0 ? _auth.SelfHosted.ApiKey : _auth.PublishableKey;
+            var selfConfirmed = _product.PublicBaseUrl.Length > 0 ? _product.PublicBaseUrl.TrimEnd('/') + "/auth/confirmed" : null;
+            return new AuthClientConfig(true, _auth.SelfHosted.PublicBaseUrl.TrimEnd('/'), selfKey, _auth.EmailPassword, new List<string>(), selfConfirmed);
+        }
         var url = _auth.EffectiveSupabaseUrl;
         var available = url.StartsWith("https://", StringComparison.Ordinal) && _auth.PublishableKey.Length > 0;
         var confirmed = _product.PublicBaseUrl.Length > 0 ? _product.PublicBaseUrl.TrimEnd('/') + "/auth/confirmed" : null;
