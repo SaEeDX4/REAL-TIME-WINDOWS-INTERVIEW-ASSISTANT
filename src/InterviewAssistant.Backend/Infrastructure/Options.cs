@@ -67,6 +67,51 @@ public sealed class SelfHostedAuthOptions
     public string KeyDirectory { get; set; } = "";
     /// <summary>Optional PKCS#8 PEM signing key supplied via configuration/secret store; wins over the file in <see cref="KeyDirectory"/>.</summary>
     public string SigningKeyPem { get; set; } = "";
+    /// <summary>SMTP route for the auth e-mails (confirmation, magic link, recovery). Empty = logging sender only.</summary>
+    public SelfHostedEmailOptions Email { get; set; } = new();
+}
+
+/// <summary>
+/// SMTP configuration for the self-hosted auth e-mails, bound from <c>Auth:SelfHosted:Email</c>. Every value
+/// defaults to empty/off: until <see cref="SmtpHost"/> and <see cref="FromAddress"/> are set, the module keeps
+/// the logging sender and no mail leaves the server. The password is a server-side secret (environment variable
+/// <c>Auth__SelfHosted__Email__Password</c>) and is never sent to clients or logged.
+/// </summary>
+public sealed class SelfHostedEmailOptions
+{
+    /// <summary>SMTP server host, e.g. smtp.titan.email. Empty disables real sending.</summary>
+    public string SmtpHost { get; set; } = "";
+    /// <summary>SMTP port. 0 = the default for <see cref="Security"/> (587 for StartTls, 25 for None).</summary>
+    public int SmtpPort { get; set; }
+    /// <summary>
+    /// Transport security: "StartTls" (default when empty; submission port 587) or "None" (plain, trusted
+    /// networks only). "SslOnConnect" (implicit TLS, port 465) is NOT supported by the built-in SMTP client
+    /// and is rejected by startup validation — use StartTls instead.
+    /// </summary>
+    public string Security { get; set; } = "";
+    /// <summary>SMTP AUTH user name (usually the mailbox address). Empty = connect without credentials.</summary>
+    public string Username { get; set; } = "";
+    /// <summary>SMTP AUTH password / app password. Secret: configuration or environment only, never logged.</summary>
+    public string Password { get; set; } = "";
+    /// <summary>Address the auth e-mails are sent from, e.g. no-reply@example.com. Required for real sending.</summary>
+    public string FromAddress { get; set; } = "";
+    /// <summary>Display name paired with <see cref="FromAddress"/>.</summary>
+    public string FromName { get; set; } = "Interview Assistant";
+
+    /// <summary>True when a real SMTP route is configured; false keeps the logging sender (no crash, no mail).</summary>
+    public bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(SmtpHost) && !string.IsNullOrWhiteSpace(FromAddress);
+
+    /// <summary>True when any field is set — used by validation to reject a half-configured route.</summary>
+    public bool IsPartiallyConfigured =>
+        !IsConfigured && (!string.IsNullOrWhiteSpace(SmtpHost) || SmtpPort != 0
+            || !string.IsNullOrWhiteSpace(Username) || !string.IsNullOrWhiteSpace(FromAddress));
+
+    /// <summary>The port actually used: the configured one, or the default for the security mode.</summary>
+    public int EffectivePort => SmtpPort > 0 ? SmtpPort : UsesStartTls ? 587 : 25;
+
+    /// <summary>True unless Security is explicitly "None" (empty means StartTls).</summary>
+    public bool UsesStartTls => !string.Equals(Security, "None", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed class OpenAiOptions
@@ -175,6 +220,14 @@ public static class ConfigValidation
         if (production && !string.IsNullOrWhiteSpace(auth.JwtSecret)) e.Add("Auth__JwtSecret must not be set in production; use Auth__JwksUrl.");
         if (auth.SelfHosted.Enabled && !Uri.TryCreate(auth.SelfHosted.Issuer, UriKind.Absolute, out _)) e.Add("Auth__SelfHosted__Issuer must be an absolute URL (https://<host>/auth/v1) when self-hosted auth is enabled.");
         if (auth.SelfHosted.Enabled && auth.SelfHosted is { AccessTokenLifetimeSeconds: <= 0 }) e.Add("Auth__SelfHosted__AccessTokenLifetimeSeconds must be positive.");
+        if (auth.SelfHosted.Enabled && auth.SelfHosted.Email.IsPartiallyConfigured) e.Add("Auth__SelfHosted__Email is half-configured: set both Auth__SelfHosted__Email__SmtpHost and Auth__SelfHosted__Email__FromAddress to send real auth e-mail, or clear all Auth__SelfHosted__Email__* values to keep the logging sender.");
+        if (auth.SelfHosted.Enabled && auth.SelfHosted.Email is { } email)
+        {
+            if (email.SmtpPort is < 0 or > 65535) e.Add("Auth__SelfHosted__Email__SmtpPort must be between 1 and 65535 (0 = default for the security mode).");
+            if (email.Security.Length > 0 && email.Security is not ("StartTls" or "None" or "SslOnConnect")) e.Add("Auth__SelfHosted__Email__Security must be 'StartTls' or 'None' (empty = StartTls).");
+            if (string.Equals(email.Security, "SslOnConnect", StringComparison.OrdinalIgnoreCase)) e.Add("Auth__SelfHosted__Email__Security 'SslOnConnect' (implicit TLS, port 465) is not supported by the built-in SMTP client; use 'StartTls' (port 587) instead.");
+            if (email.FromAddress.Length > 0 && !System.Net.Mail.MailAddress.TryCreate(email.FromAddress, out _)) e.Add("Auth__SelfHosted__Email__FromAddress must be a valid e-mail address.");
+        }
         if (production && string.IsNullOrWhiteSpace(ai.ApiKey)) e.Add("OpenAI__ApiKey is required.");
         if (production && string.IsNullOrWhiteSpace(paddle.ApiKey)) e.Add("Paddle__ApiKey is required.");
         if (production && string.IsNullOrWhiteSpace(paddle.WebhookSecret)) e.Add("Paddle__WebhookSecret is required.");
